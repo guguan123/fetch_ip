@@ -142,28 +142,6 @@ DWORD WINAPI FetchThreadProc(LPVOID lpParam) {
 }
 
 /**
- * UseDarkMode - 检测系统主题
- * 
- * 读取注册表 \HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize
- * 的 AppsUseLightTheme 值为 1 就返回 FALSE，值为 0 就返回 TRUE
- */
-BOOL UseDarkMode() {
-	// Windows 10 1809+ 比较可靠的方式（读注册表）
-	HKEY hKey;
-	if (RegOpenKeyExW(HKEY_CURRENT_USER, 
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 
-                      0, KEY_READ, &hKey) == ERROR_SUCCESS)
-	{
-		DWORD value;
-		DWORD size = sizeof(value);
-		RegQueryValueExW(hKey, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&value, &size);
-		RegCloseKey(hKey);
-		return (value == 0);  // 0 = 深色
-	}
-	return FALSE;
-}
-
-/**
  * WindowProc - 窗口消息处理函数（回调函数）
  * 
  * Windows是消息驱动的操作系统。所有用户操作（点击、键盘输入、窗口移动等）
@@ -307,8 +285,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	// 窗口创建失败（极少发生，通常是内存不足）
 	if (hwnd == NULL) return 0;
 
-	BOOL dark = UseDarkMode();
-	DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));   // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE
+	// Windows 10 1809+ 比较可靠的方式（读注册表）
+	HKEY hKeyPersonalize;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, 
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 
+                      0, KEY_READ, &hKeyPersonalize) == ERROR_SUCCESS)
+	{
+		DWORD personalizeValue;
+		DWORD personalizeValueSize = sizeof(personalizeValue);
+		RegQueryValueExW(hKeyPersonalize, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&personalizeValue, &personalizeValueSize);
+		RegCloseKey(hKeyPersonalize);
+		if (personalizeValue == 0) {  // 0 = 深色
+			BOOL darkThemes = TRUE;
+			DwmSetWindowAttribute(hwnd, 20, &darkThemes, sizeof(darkThemes));   // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE
+		}
+	}
 
 	// ShowWindow: 显示窗口
 	// nCmdShow参数控制窗口初始状态（正常显示、最小化、最大化等）

@@ -5,7 +5,7 @@ CFLAGS = -Wall -municode -mwindows -O2
 LIBS = -lwinhttp -lcomctl32 -luser32 -ldwmapi
 
 # 目标文件名
-TARGET = NekoIP.exe
+TARGET = fetch_ip.exe
 
 # 所有的源文件
 SRCS = main.c
