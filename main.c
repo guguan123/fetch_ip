@@ -19,14 +19,14 @@ processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 // 控件ID定义 - 用于标识窗口中的不同控件
 #define ID_BUTTON_FETCH 101    // "查询IP"按钮的ID
-#define ID_EDIT_IP      102    // 显示IP的文本框ID（虽然这里用全局变量存储了）
+#define ID_DISPLAY_IP      102    // 显示IP的文本框ID（虽然这里用全局变量存储了）
 
 #define WM_IP_FETCH_SUCCESS (WM_USER + 1)
 #define WM_IP_FETCH_FAILED  (WM_USER + 2)
 
 // 全局变量 - 存储窗口控件的句柄，方便在不同函数中访问
-HWND hEdit;     // IP显示文本框的句柄
-HWND hButton;   // 查询按钮的句柄（新增，用于启用/禁用按钮）
+HWND ipDisplayBox;     // IP显示文本框的句柄
+HWND checkIpButton;   // 查询按钮的句柄（新增，用于启用/禁用按钮）
 
 /**
  * FetchIP函数 - 使用WinHTTP库发送HTTPS请求获取IP地址
@@ -41,7 +41,7 @@ wchar_t* FetchIP() {
 	HINTERNET hSession = NULL;   // 会话句柄 - 代表整个HTTP会话
 	HINTERNET hConnect = NULL;   // 连接句柄 - 代表与特定服务器的连接
 	HINTERNET hRequest = NULL;   // 请求句柄 - 代表具体的HTTP请求
-	wchar_t* pResultIP = NULL;
+	wchar_t* resultIp = NULL;
 
 	// 初始化WinHTTP会话
 	hSession = WinHttpOpen(L"WinHTTP", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 
@@ -63,52 +63,52 @@ wchar_t* FetchIP() {
 								  WINHTTP_FLAG_SECURE);
 	if (!hRequest) goto cleanup;
 
-	BOOL bResults = FALSE;       // 操作结果标志，WinAPI常用BOOL类型
+	BOOL success = FALSE;       // 操作结果标志，WinAPI常用BOOL类型
 	// 发送HTTP请求
-	bResults = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-	if (!bResults) goto cleanup;
+	success = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+	if (!success) goto cleanup;
 
 	// 接收服务器响应
 	if (WinHttpReceiveResponse(hRequest, NULL)) {
-		DWORD dwSize = 0;            // 数据大小，DWORD是Windows定义的32位无符号整数
-		DWORD dwTotalSize = 0;       // 已累计获取的大小
+		DWORD chunkSize = 0;            // 数据大小，DWORD是Windows定义的32位无符号整数
+		DWORD totalSize = 0;       // 已累计获取的大小
 		const DWORD MAX_SIZE = 4096; // 4KB 封顶上限
-		char* pszFullBuffer = NULL;  // 最终合并的原始数据
-		DWORD dwDownloaded = 0;      // 实际下载的字节数
+		char* responseBuffer = NULL;  // 最终合并的原始数据
+		DWORD downloadedSize = 0;      // 实际下载的字节数
 		// 循环读取响应数据（处理大数据时分块读取）
 		do {
-			dwSize = 0;
+			chunkSize = 0;
 			// 查询可用数据大小
-			if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) break;
-			if (dwSize == 0) break;  // 没有更多数据，结束循环
+			if (!WinHttpQueryDataAvailable(hRequest, &chunkSize)) break;
+			if (chunkSize == 0) break;  // 没有更多数据，结束循环
 
 			// 检查是否超过上限
-			if (dwTotalSize + dwSize > MAX_SIZE) dwSize = MAX_SIZE - dwTotalSize; // 截断剩余部分
+			if (totalSize + chunkSize > MAX_SIZE) chunkSize = MAX_SIZE - totalSize; // 截断剩余部分
 
 			// 第一次分配用 malloc，后续扩容用 realloc
-			char* pszTemp = (char*)realloc(pszFullBuffer, dwTotalSize + dwSize + 1);
-			if (!pszTemp) {
+			char* newBuffer = (char*)realloc(responseBuffer, totalSize + chunkSize + 1);
+			if (!newBuffer) {
 				// 内存分配失败
 				SetLastError(ERROR_NOT_ENOUGH_MEMORY);
 				break;
 			}
-			pszFullBuffer = pszTemp;
+			responseBuffer = newBuffer;
 
 			// 读取数据到缓冲区的末尾
-			if (WinHttpReadData(hRequest, (LPVOID)(pszFullBuffer + dwTotalSize), dwSize, &dwDownloaded)) dwTotalSize += dwDownloaded;
+			if (WinHttpReadData(hRequest, (LPVOID)(responseBuffer + totalSize), chunkSize, &downloadedSize)) totalSize += downloadedSize;
 
-			if (dwTotalSize >= MAX_SIZE) break; // 达到上限，收工
-		} while (dwSize > 0);  // 如果还有数据，继续循环
+			if (totalSize >= MAX_SIZE) break; // 达到上限，收工
+		} while (chunkSize > 0);  // 如果还有数据，继续循环
 
-		if (pszFullBuffer) {
+		if (responseBuffer) {
 			// 确保字符串结尾
-			pszFullBuffer[dwTotalSize] = '\0';
+			responseBuffer[totalSize] = '\0';
 
 			// 转换为宽字符返回
-			pResultIP = (wchar_t*)malloc((dwTotalSize + 1) * sizeof(wchar_t));
-			if (pResultIP) MultiByteToWideChar(CP_UTF8, 0, pszFullBuffer, -1, pResultIP, dwTotalSize + 1);
+			resultIp = (wchar_t*)malloc((totalSize + 1) * sizeof(wchar_t));
+			if (resultIp) MultiByteToWideChar(CP_UTF8, 0, responseBuffer, -1, resultIp, totalSize + 1);
 			// 释放原始字节缓冲区
-			free(pszFullBuffer);
+			free(responseBuffer);
 		}
 	}
 
@@ -118,11 +118,11 @@ cleanup:
 	if (hConnect) WinHttpCloseHandle(hConnect);
 	if (hSession) WinHttpCloseHandle(hSession);
 
-	return pResultIP; // 返回给调用者
+	return resultIp; // 返回给调用者
 }
 
 // 线程函数：专门在后台跑 FetchIP
-DWORD WINAPI FetchThreadProc(LPVOID lpParam) {
+DWORD WINAPI FetchIpThread(LPVOID lpParam) {
 	HWND hwnd = (HWND)lpParam;
 
 	// 先把之前的错误清空
@@ -157,17 +157,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		// 窗口正在创建
 		case WM_CREATE: {
 			// 创建按钮控件
-			hButton = CreateWindow(L"BUTTON", L"Check my IP", 
-			                       WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON,
-			                       20, 20, 120, 40, 
-			                       hwnd, (HMENU)ID_BUTTON_FETCH, 
-			                       (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE), NULL);
+			checkIpButton = CreateWindow(L"BUTTON", L"Check my IP",
+			                             WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP,
+			                             20, 20, 120, 40,
+			                             hwnd, (HMENU)ID_BUTTON_FETCH,
+			                             (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE), NULL);
 
 			// 创建编辑框控件（文本显示框）
-			hEdit = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", L"", 
-			                       WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-			                       20, 80, 240, 30, 
-			                       hwnd, (HMENU)ID_EDIT_IP, NULL, NULL);
+			ipDisplayBox = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", L"",
+			                             WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP,
+			                             20, 80, 240, 30,
+			                             hwnd, (HMENU)ID_DISPLAY_IP, NULL, NULL);
+
+			// 让按钮获得焦点
+			SetFocus(checkIpButton);
 
 			// 设置字体：使用系统默认GUI字体，保证在不同Windows版本上显示一致
 			// GetStockObject: 获取系统预定义的图形对象（如画刷、字体、画笔等）
@@ -177,35 +180,36 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			// SendMessage: 向窗口发送消息，这里发送WM_SETFONT设置字体
 			// 参数3: (WPARAM)hFont 是字体句柄
 			// 参数4: (LPARAM)TRUE 表示立即重绘控件
-			SendMessage(hEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
-			SendMessage(hButton, WM_SETFONT, (WPARAM)hFont, TRUE);
+			SendMessage(ipDisplayBox, WM_SETFONT, (WPARAM)hFont, TRUE);
+			SendMessage(checkIpButton, WM_SETFONT, (WPARAM)hFont, TRUE);
 			break;
 		}
 
 		// 用户与控件交互时产生（点击按钮、选择菜单等）
 		case WM_COMMAND: {
 			// LOWORD宏: 从wParam中提取低16位，对于控件消息这是控件ID
-			if (LOWORD(wParam) == ID_BUTTON_FETCH) {
-				// 用户点击了"查询IP"按钮
+			if (LOWORD(wParam) == ID_BUTTON_FETCH) { // 用户点击了"查询IP"按钮
 
 				// 禁用按钮，防止用户重复点击导致多个并发请求
-				EnableWindow(hButton, FALSE);
+				EnableWindow(checkIpButton, FALSE);
 				// 改变按钮文本，给用户视觉反馈
-				SetWindowText(hButton, L"Checking...");
+				SetWindowText(checkIpButton, L"Checking...");
 				// 清空之前的IP显示，显示加载状态
-				SetWindowText(hEdit, L"Loading...");
+				SetWindowText(ipDisplayBox, L"Loading...");
+				// 把焦点给文本显示框
+				SetFocus(ipDisplayBox);
 
 				// 启动异步线程，传入窗口句柄作为参数
 				// 这样主线程立刻就结束了，窗口不会卡死
-				HANDLE hThread = CreateThread(NULL, 0, FetchThreadProc, (LPVOID)hwnd, 0, NULL);
+				HANDLE hThread = CreateThread(NULL, 0, FetchIpThread, (LPVOID)hwnd, 0, NULL);
 				if (hThread) {
 					// 释放句柄，线程继续运行
 					CloseHandle(hThread);
 				} else {
 					// 创建线程失败
-					SetWindowText(hEdit, L"Failed to create thread");
-					EnableWindow(hButton, TRUE);
-					SetWindowText(hButton, L"Retry");
+					SetWindowText(ipDisplayBox, L"Failed to create thread");
+					EnableWindow(checkIpButton, TRUE);
+					SetWindowText(checkIpButton, L"Retry");
 				}
 			}
 			break;
@@ -213,11 +217,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
 		case WM_IP_FETCH_SUCCESS: {
 			wchar_t* ip = (wchar_t*)wParam;
-			SetWindowText(hEdit, ip);
+			SetWindowText(ipDisplayBox, ip);
 			free(ip); // 记得在这里释放内存喵！
 
-			EnableWindow(hButton, TRUE);
-			SetWindowText(hButton, L"Check my IP");
+			EnableWindow(checkIpButton, TRUE);
+			SetWindowText(checkIpButton, L"Check my IP");
 			break;
 		}
 
@@ -225,10 +229,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			DWORD err = (DWORD)wParam;
 			wchar_t buf[128];
 			swprintf(buf, 128, L"Error: %lu", err);
-			SetWindowText(hEdit, buf);
+			SetWindowText(ipDisplayBox, buf);
 
-			EnableWindow(hButton, TRUE);
-			SetWindowText(hButton, L"Retry");
+			EnableWindow(checkIpButton, TRUE);
+			SetWindowText(checkIpButton, L"Retry");
 			break;
 		}
 
@@ -286,15 +290,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	if (hwnd == NULL) return 0;
 
 	// Windows 10 1809+ 比较可靠的方式（读注册表）
-	HKEY hKeyPersonalize;
+	HKEY keyPersonalize;
 	if (RegOpenKeyExW(HKEY_CURRENT_USER, 
                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 
-                      0, KEY_READ, &hKeyPersonalize) == ERROR_SUCCESS)
+                      0, KEY_READ, &keyPersonalize) == ERROR_SUCCESS)
 	{
 		DWORD personalizeValue;
 		DWORD personalizeValueSize = sizeof(personalizeValue);
-		RegQueryValueExW(hKeyPersonalize, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&personalizeValue, &personalizeValueSize);
-		RegCloseKey(hKeyPersonalize);
+		RegQueryValueExW(keyPersonalize, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&personalizeValue, &personalizeValueSize);
+		RegCloseKey(keyPersonalize);
 		if (personalizeValue == 0) {  // 0 = 深色
 			BOOL darkThemes = TRUE;
 			DwmSetWindowAttribute(hwnd, 20, &darkThemes, sizeof(darkThemes));   // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -311,12 +315,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 
 	// 从消息队列获取消息
 	while (GetMessage(&msg, NULL, 0, 0)) {
-		// 翻译键盘消息（如将WM_KEYDOWN转换为WM_CHAR）
-		// 这对于编辑框接收字符输入是必需的
-		TranslateMessage(&msg);
-
-		// 将消息分派到窗口处理函数（WindowProc）
-		DispatchMessage(&msg);
+		if (!IsDialogMessage(hwnd, &msg)) {
+			TranslateMessage(&msg);
+			DispatchMessage(&msg);
+		}
 	}
 
 	// msg.wParam包含PostQuitMessage传递的退出代码，通常返回0表示正常退出
