@@ -2,7 +2,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 # 创建主窗口
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "IP Fetcher (PS Edition)"
+$form.Text = "IP Fetcher"
 $form.Size = New-Object System.Drawing.Size(300, 180)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedSingle"
@@ -24,23 +24,18 @@ $form.Controls.AddRange(@($button, $edit))
 
 # 按钮点击逻辑
 $button.Add_Click({
-    $button.Enabled = $false
-    $button.Text = "Checking..."
-    $edit.Text = "Loading..."
-
-    # 在 PowerShell 中，我们可以用 Job 或者直接调用 .NET 的异步方法
-    # 这里为了简单演示，直接调用 Invoke-RestMethod (底层也是 .NET)
-    # 注意：在复杂的 GUI 中，通常会用 [System.ComponentModel.BackgroundWorker] 防止界面卡死
-    try {
-        # 对应你 C 代码里的 FetchIP()
-        $ip = Invoke-RestMethod -Uri "https://neko.guguan.us.kg/ip" -TimeoutSec 5
-        $edit.Text = $ip.ToString().Trim()
-    } catch {
-        $edit.Text = "Error: " + $_.Exception.Message
-    } finally {
-        $button.Enabled = $true
-        $button.Text = "Check my IP"
-    }
+	$button.Enabled = $false
+	$button.Text = "Checking..."
+	$edit.Text = "Loading..."
+	try {
+		$ip = Invoke-RestMethod -Uri "https://neko.guguan.us.kg/ip" -TimeoutSec 5
+		$edit.Text = $ip.ToString().Trim()
+	} catch {
+		$edit.Text = "Error: " + $_.Exception.Message
+	} finally {
+		$button.Enabled = $true
+		$button.Text = "Check my IP"
+	}
 })
 
 # 显示窗口
