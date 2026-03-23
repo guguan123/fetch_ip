@@ -17,8 +17,8 @@ name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
 processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #endif
 
-// 控件ID定义 - 用于标识窗口中的不同控件
-#define ID_BUTTON_FETCH 101    // "查询IP"按钮的ID
+// 控件ID定义
+#define ID_BUTTON_FETCH IDOK   // "查询IP"按钮的ID
 #define ID_DISPLAY_IP   102    // 显示IP的文本框ID（虽然这里用全局变量存储了）
 
 // 获取IP成功
@@ -157,9 +157,6 @@ HWND RestoreIpButton(HWND hwnd, const wchar_t* text) {
 	// 恢复可用状态和文字
 	EnableWindow(checkIpButton, TRUE);
 	SetWindowText(checkIpButton, text);
-
-	// 将按钮设为“默认按钮”
-	SendMessage(checkIpButton, BM_SETSTYLE, BS_DEFPUSHBUTTON, TRUE);
 
 	// 如果当前没有焦点，就把焦点还给按钮
     if (GetFocus() == NULL) {
