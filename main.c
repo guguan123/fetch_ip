@@ -54,7 +54,7 @@ wchar_t* FetchIP() {
 	if (!hSession) return NULL;
 
 	// 建立到服务器的连接
-	hConnect = WinHttpConnect(hSession, L"neko.guguan.us.kg", INTERNET_DEFAULT_HTTPS_PORT, 0);
+	hConnect = WinHttpConnect(hSession, L"neko.631481.xyz", INTERNET_DEFAULT_HTTPS_PORT, 0);
 	if (!hConnect) {
 		// 连接失败，关闭句柄并退出
 		if (hSession) WinHttpCloseHandle(hSession);
