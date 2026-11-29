@@ -1,15 +1,16 @@
 #define _UNICODE
-#include <windows.h>
-#include <winhttp.h>
-#include <commctrl.h>
 #include <stdio.h>
+#include <windows.h>
+#include <wininet.h>
+#include <stdlib.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 
 #ifdef _MSC_VER
 // Link libraries (MSVC only)
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "dwmapi.lib")
 // Enable modern visual styles (Common Controls 6.0)
 #pragma comment(linker,"\"/manifestdependency:type='win32' \
@@ -17,158 +18,260 @@ name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
 processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #endif
 
-// 控件ID定义
-#define ID_BUTTON_FETCH IDOK   // "查询IP"按钮的ID
-#define ID_DISPLAY_IP   102    // 显示IP的文本框ID（虽然这里用全局变量存储了）
+// 控件ID与自定义异步完成消息定义
+#define ID_BUTTON_FETCH  IDOK          // "查询IP"按钮的ID
+#define ID_DISPLAY_IP    102           // 显示IP的文本框ID
+#define WM_IP_FETCH_DONE (WM_APP + 1)  // 异步请求完成消息
 
-// 获取IP成功
-#define WM_IP_FETCH_SUCCESS (WM_USER + 1)
-// 获取IP失败
-#define WM_IP_FETCH_FAILED  (WM_USER + 2)
+#define BUFFER_LEN       128
 
-// 全局变量 - 存储窗口控件的句柄，方便在不同函数中访问
-HWND ipDisplayBox;    // IP显示文本框的句柄
-HWND checkIpButton;   // 查询按钮的句柄（新增，用于启用/禁用按钮）
+// 异步 GET 请求状态机阶段
+typedef enum {
+	REQ_STATE_SEND_REQ = 0,       // 发送请求阶段：调用 HttpSendRequestW 发起请求；若返回 ERROR_IO_PENDING，则等回调完成后切入接收阶段
+	REQ_STATE_RESPONSE_RECV_DATA, // 接收响应阶段：调用 InternetReadFile 读取响应体到 OutputBuffer
+	REQ_STATE_COMPLETE            // 完成阶段：响应数据读取完毕，准备关闭句柄并通知主线程更新界面
+} REQ_STATE;
 
-/**
- * 使用WinHTTP库发送HTTPS请求获取IP地址
- * 
- * @return IP字符串指针，调用者需要 free() 它
- */
-wchar_t* FetchIP() {
-	// WinHTTP句柄变量声明
-	HINTERNET hSession = NULL;   // 会话句柄 - 代表整个HTTP会话
-	HINTERNET hConnect = NULL;   // 连接句柄 - 代表与特定服务器的连接
-	HINTERNET hRequest = NULL;   // 请求句柄 - 代表具体的HTTP请求
-	wchar_t* resultIp = NULL;
+// 单次异步请求上下文
+typedef struct _REQUEST_CONTEXT {
+	HWND hwnd;
+	HINTERNET SessionHandle;
+	HINTERNET RequestHandle;
+	HINTERNET ConnectHandle;
 
-	/**
-	 * 工作流程：Open(初始化) -> Connect(连接服务器) -> OpenRequest(创建请求) 
-	 *          -> SendRequest(发送) -> ReceiveResponse(接收响应) -> ReadData(读取数据)
-	 */
+	REQ_STATE State;
+	DWORD Error;
+	BOOL Success;
 
-	// 初始化WinHTTP会话
-	hSession = WinHttpOpen(L"WinHTTP", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 
-						   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+	char OutputBuffer[BUFFER_LEN];
+	DWORD DownloadedBytes;
 
-	if (!hSession) return NULL;
+	BOOL NotifiedUi;
+	BOOL Closing;
+} REQUEST_CONTEXT, *PREQUEST_CONTEXT;
 
-	// 建立到服务器的连接
-	hConnect = WinHttpConnect(hSession, L"neko.631481.xyz", INTERNET_DEFAULT_HTTPS_PORT, 0);
-	if (!hConnect) {
-		// 连接失败，关闭句柄并退出
-		if (hSession) WinHttpCloseHandle(hSession);
-		return NULL;
-	}
+// 全局变量 - 窗口控件句柄与请求上下文
+HWND ipDisplayBox,  // IP显示文本框的句柄
+     checkIpButton; // 查询按钮的句柄
+PREQUEST_CONTEXT ReqContext;
 
-	// 创建HTTP请求对象
-	hRequest = WinHttpOpenRequest(hConnect, L"GET", L"/ip", NULL, 
-								  WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 
-								  WINHTTP_FLAG_SECURE);
-	if (!hRequest) goto cleanup;
-
-	BOOL success = FALSE;       // 操作结果标志，WinAPI常用BOOL类型
-	// 发送HTTP请求
-	success = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-	if (!success) goto cleanup;
-
-	// 接收服务器响应
-	if (WinHttpReceiveResponse(hRequest, NULL)) {
-		DWORD chunkSize = 0;         // 数据大小，DWORD是Windows定义的32位无符号整数
-		DWORD totalSize = 0;         // 已累计获取的大小
-		const DWORD MAX_SIZE = 4096; // 4KB 封顶上限
-		char* responseBuffer = NULL; // 最终合并的原始数据
-		DWORD downloadedSize = 0;    // 实际下载的字节数
-		// 循环读取响应数据（处理大数据时分块读取）
-		do {
-			chunkSize = 0;
-			// 查询可用数据大小
-			if (!WinHttpQueryDataAvailable(hRequest, &chunkSize)) break;
-			if (chunkSize == 0) break;  // 没有更多数据，结束循环
-
-			// 检查是否超过上限
-			if (totalSize + chunkSize > MAX_SIZE) chunkSize = MAX_SIZE - totalSize; // 截断剩余部分
-
-			// 第一次分配用 malloc，后续扩容用 realloc
-			char* newBuffer = (char*)realloc(responseBuffer, totalSize + chunkSize + 1);
-			if (!newBuffer) {
-				// 内存分配失败
-				SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-				break;
-			}
-			responseBuffer = newBuffer;
-
-			// 读取数据到缓冲区的末尾
-			if (WinHttpReadData(hRequest, (LPVOID)(responseBuffer + totalSize), chunkSize, &downloadedSize)) totalSize += downloadedSize;
-
-			if (totalSize >= MAX_SIZE) break; // 达到上限，收工
-		} while (chunkSize > 0);  // 如果还有数据，继续循环
-
-		if (responseBuffer) {
-			// 确保字符串结尾
-			responseBuffer[totalSize] = '\0';
-
-			// 转换为宽字符返回
-			resultIp = (wchar_t*)malloc((totalSize + 1) * sizeof(wchar_t));
-			if (resultIp) MultiByteToWideChar(CP_UTF8, 0, responseBuffer, -1, resultIp, totalSize + 1);
-			// 释放原始字节缓冲区
-			free(responseBuffer);
-		}
-	}
-
-cleanup:
-	// 资源清理：按照创建顺序的逆序关闭句柄
-	if (hRequest) WinHttpCloseHandle(hRequest);
-	if (hConnect) WinHttpCloseHandle(hConnect);
-	if (hSession) WinHttpCloseHandle(hSession);
-
-	return resultIp; // 返回给调用者
+void DebugLogA(const char* fmt, ...) {
+	char buf[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+	OutputDebugStringA(buf);
 }
-
-// 线程函数，在后台跑 FetchIP
-DWORD WINAPI FetchIpThread(LPVOID lpParam) {
-	HWND hwnd = (HWND)lpParam;
-
-	// 清空错误
-	SetLastError(0);
-
-	wchar_t* ip = FetchIP();
-
-	if (ip) {
-		// 成功了就把 IP 字符串指针塞进消息里发回去
-		PostMessage(hwnd, WM_IP_FETCH_SUCCESS, (WPARAM)ip, 0);
-	} else {
-		// 失败了发错误消息
-		DWORD err = GetLastError();
-		PostMessage(hwnd, WM_IP_FETCH_FAILED, (WPARAM)err, 0);
-	}
-	return 0;
+void DebugLogW(const wchar_t *fmt, ...) {
+	wchar_t buf[512];
+	va_list args;
+	va_start(args, fmt);
+	vswprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, args);
+	va_end(args);
+	OutputDebugStringW(buf);
 }
 
 /**
  * 恢复按钮状态
- * @param hwnd       父窗口句柄
- * @param button     按钮句柄
- * @param text       要设置的新文本
- * 
+ *
+ * @param text 要设置的新文本
  * @return 按钮句柄 / NULL
  */
-HWND RestoreIpButton(HWND hwnd, const wchar_t* text) {
+HWND RestoreIpButton(const wchar_t* text) {
 	// 恢复可用状态和文字
 	EnableWindow(checkIpButton, TRUE);
-	SetWindowText(checkIpButton, text);
+	SetWindowTextW(checkIpButton, text);
 
 	// 如果当前没有焦点，就把焦点还给按钮
-    if (GetFocus() == NULL) {
-		return SetFocus(checkIpButton);
-	} else {
-		return NULL;
+	if (GetFocus() == NULL) return SetFocus(checkIpButton);
+	return NULL;
+}
+
+/**
+ * 异步读取响应体
+ *
+ * @param ReqContext
+ * @return GetLastError()
+ */
+DWORD RecvResponseData(__inout PREQUEST_CONTEXT ReqContext) {
+read_loop:
+	if (ReqContext->Closing || ReqContext->RequestHandle == NULL) return ERROR_OPERATION_ABORTED;
+	if (ReqContext->DownloadedBytes >= BUFFER_LEN - 1) {
+		ReqContext->State = REQ_STATE_COMPLETE;
+		return ERROR_SUCCESS;
+	}
+
+	DWORD ReadBytes;
+	BOOL Success = InternetReadFile(
+		ReqContext->RequestHandle,
+		ReqContext->OutputBuffer + ReqContext->DownloadedBytes,
+		BUFFER_LEN - 1 - ReqContext->DownloadedBytes,
+		&ReadBytes
+	);
+
+	if (Success) {
+		ReqContext->DownloadedBytes += ReadBytes;
+		DebugLogA("ReadBytes=%lu, ReqContext->DownloadedBytes=%lu\n", ReadBytes, ReqContext->DownloadedBytes);
+		if (ReadBytes == 0 || ReqContext->DownloadedBytes >= BUFFER_LEN - 1) {
+			ReqContext->State = REQ_STATE_COMPLETE;
+			DebugLogA("ReqContext->State=REQ_STATE_COMPLETE\n");
+			return ERROR_SUCCESS;
+		} else {
+			goto read_loop;
+		}
+	}
+	return GetLastError();
+}
+
+/**
+ * 核心异步状态机驱动函数
+ *
+ * @param ReqContext 指向请求上下文结构的指针
+ * @param Error 上一次异步调用返回的错误
+ */
+VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
+
+	if (Error == ERROR_SUCCESS && ReqContext->State != REQ_STATE_COMPLETE) {
+		switch (ReqContext->State) {
+			case REQ_STATE_SEND_REQ:
+				// 发送请求
+				if (ReqContext->RequestHandle) {
+					if (HttpSendRequestW(ReqContext->RequestHandle, NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE, 0)) {
+						// 同步发送成功时，直接触发一次读取
+						Error = RecvResponseData(ReqContext);
+						DebugLogA("HttpSendRequestW true, Error=%lu\n", Error);
+					} else {
+						Error = GetLastError();
+						DebugLogA("HttpSendRequestW false, Error=%lu\n", Error);
+					}
+					if (ReqContext->State < REQ_STATE_RESPONSE_RECV_DATA) ReqContext->State = REQ_STATE_RESPONSE_RECV_DATA;
+				} else {
+					Error = ERROR_OPERATION_ABORTED;
+				}
+				break;
+
+			case REQ_STATE_RESPONSE_RECV_DATA:
+				// 读取响应
+				Error = RecvResponseData(ReqContext);
+				DebugLogA("REQ_STATE_RESPONSE_RECV_DATA, Error=%lu\n", Error);
+				break;
+
+			default:
+				Error = ERROR_INVALID_STATE;
+				break;
+		}
+	}
+
+	// 还在等异步回调或还没读完（同步读到非零字节且未完成）
+	if (Error == ERROR_IO_PENDING || ReqContext->Closing) return;
+
+	// 请求完成或出错：关闭请求和连接句柄
+	if (ReqContext->RequestHandle) {
+		InternetCloseHandle(ReqContext->RequestHandle);
+		ReqContext->RequestHandle = NULL;
+	}
+	if (ReqContext->ConnectHandle) {
+		InternetCloseHandle(ReqContext->ConnectHandle);
+		ReqContext->ConnectHandle = NULL;
+	}
+	// 通知主线程更新界面
+	if (ReqContext->NotifiedUi != TRUE) {
+		ReqContext->NotifiedUi = TRUE;
+		ReqContext->Success = (Error == ERROR_SUCCESS && ReqContext->State == REQ_STATE_COMPLETE);
+		ReqContext->Error = Error;
+		PostMessageW(ReqContext->hwnd, WM_IP_FETCH_DONE, 0, (LPARAM)ReqContext);
 	}
 }
 
 /**
- * 窗口消息处理函数（回调函数）
+ * WinINet 异步状态回调函数
  * 
+ * @param hInternet 调用回调函数的句柄。
+ * @param dwContext 指向应用程序定义上下文的指针。
+ * @param dwInternetStatus 指示调用回调原因的状态码。
+ * @param lpvStatusInformation 指向保存回调特定数据的缓冲区的指针。
+ * @param dwStatusInformationLength 指定 lpvStatusInformation 缓冲区的大小。
+ */
+void CALLBACK CallBack(
+    __in HINTERNET hInternet,
+    __in DWORD_PTR dwContext,
+    __in DWORD dwInternetStatus,
+    __in_bcount(dwStatusInformationLength) LPVOID lpvStatusInformation,
+    __in DWORD dwStatusInformationLength
+) {
+	PREQUEST_CONTEXT ReqContext = (PREQUEST_CONTEXT)dwContext;
+	if (ReqContext == NULL || ReqContext->Closing) return;
+
+	switch (dwInternetStatus) {
+		case INTERNET_STATUS_REQUEST_COMPLETE: {
+			LPINTERNET_ASYNC_RESULT AsyncResult = (LPINTERNET_ASYNC_RESULT)lpvStatusInformation;
+			DWORD Error = AsyncResult ? AsyncResult->dwError : ERROR_GEN_FAILURE;
+
+			// 读取响应阶段
+			ProcessRequest(ReqContext, Error);
+			break;
+		}
+
+		default:
+			break;
+	}
+}
+
+/**
+ * 创建并启动一次异步 IP 查询
+ */
+DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
+	if (ReqContext == NULL) return ERROR_INVALID_PARAMETER;
+	if (ReqContext->SessionHandle == NULL) return ERROR_INVALID_HANDLE;
+	if (ReqContext->Closing) return ERROR_OPERATION_ABORTED;
+
+	ReqContext->State = REQ_STATE_SEND_REQ;
+	ReqContext->Error = ERROR_SUCCESS;
+	ReqContext->Success = FALSE;
+	ReqContext->DownloadedBytes = 0;
+	ReqContext->OutputBuffer[0] = '\0';
+	ReqContext->NotifiedUi = FALSE;
+
+	// 建立连接对象（传入 ReqContext 作为异步回调上下文）
+	ReqContext->ConnectHandle = InternetConnectW(
+		ReqContext->SessionHandle,
+		L"neko.631481.xyz",
+		INTERNET_DEFAULT_HTTPS_PORT,
+		NULL,
+		NULL,
+		INTERNET_SERVICE_HTTP,
+		0,
+		(DWORD_PTR)ReqContext
+	);
+	if (ReqContext->ConnectHandle == NULL) return GetLastError();
+
+	// 创建 HTTPS GET 请求对象
+	ReqContext->RequestHandle = HttpOpenRequestW(
+		ReqContext->ConnectHandle,
+		L"GET",
+		L"/ip",
+		NULL,
+		NULL,
+		NULL,
+		INTERNET_FLAG_SECURE,
+		(DWORD_PTR)ReqContext
+	);
+	if (ReqContext->RequestHandle == NULL) {
+		DWORD Error = GetLastError();
+		InternetCloseHandle(ReqContext->ConnectHandle);
+		ReqContext->ConnectHandle = NULL;
+		return Error;
+	}
+
+	// 启动状态机（内部若返回 ERROR_IO_PENDING，将由 CallBack 继续推进）
+	ProcessRequest(ReqContext, ERROR_SUCCESS);
+	return ERROR_SUCCESS;
+}
+
+/**
+ * 窗口消息处理函数（回调函数）
+ *
  * @param hwnd      窗口句柄
  * @param uMsg      消息类型
  * @param wParam    消息附加参数，含义取决于消息类型
@@ -179,29 +282,57 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		// 窗口正在创建
 		case WM_CREATE: {
 			// 创建按钮控件
-			checkIpButton = CreateWindow(L"BUTTON", L"Check my IP",
-			                             WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP,
-			                             20, 20, 120, 40,
-			                             hwnd, (HMENU)ID_BUTTON_FETCH,
-			                             (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE), NULL);
+			checkIpButton = CreateWindowExW(0, L"BUTTON", L"Check my IP",
+			                                WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP,
+			                                20, 20, 120, 40,
+			                                hwnd, (HMENU)ID_BUTTON_FETCH,
+			                                (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), NULL);
 
 			// 创建编辑框控件（文本显示框）
-			ipDisplayBox = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", L"",
-			                             WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP,
-			                             20, 80, 240, 30,
-			                             hwnd, (HMENU)ID_DISPLAY_IP, NULL, NULL);
+			ipDisplayBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+			                               WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP,
+			                               20, 80, 240, 30,
+			                               hwnd, (HMENU)ID_DISPLAY_IP, NULL, NULL);
 
 			// 让按钮获得焦点
 			SetFocus(checkIpButton);
 
 			// 使用系统默认GUI字体
 			HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-			SendMessage(ipDisplayBox, WM_SETFONT, (WPARAM)hFont, TRUE);
-			SendMessage(checkIpButton, WM_SETFONT, (WPARAM)hFont, TRUE);
+			SendMessageW(ipDisplayBox, WM_SETFONT, (WPARAM)hFont, TRUE);
+			SendMessageW(checkIpButton, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+			ReqContext = (PREQUEST_CONTEXT)calloc(1, sizeof(REQUEST_CONTEXT));
+			if (!ReqContext) {
+				SetWindowTextW(ipDisplayBox, L"Error: ERROR_NOT_ENOUGH_MEMORY");
+				EnableWindow(checkIpButton, FALSE);
+				break;
+			}
+
+			ReqContext->hwnd = hwnd;
+
+			// 创建 WinINet 会话句柄并指定异步模式
+			ReqContext->SessionHandle = InternetOpenW(L"WinInet HTTP", INTERNET_OPEN_TYPE_PRECONFIG,
+			                                          NULL, NULL, INTERNET_FLAG_ASYNC);
+			if (ReqContext->SessionHandle == NULL) {
+				DWORD Error = GetLastError();
+				wchar_t buf[64];
+				swprintf(buf, 64, L"InternetOpen: %lu", Error);
+				SetWindowTextW(ipDisplayBox, buf);
+				EnableWindow(checkIpButton, FALSE);
+				break;
+			}
+
+			// 将句柄的状态回调设置为 Callback 函数
+			if (InternetSetStatusCallbackW(ReqContext->SessionHandle, (INTERNET_STATUS_CALLBACK)CallBack) == INTERNET_INVALID_STATUS_CALLBACK) {
+				SetWindowTextW(ipDisplayBox, L"InternetSetStatusCallback: INTERNET_INVALID_STATUS_CALLBACK");
+				EnableWindow(checkIpButton, FALSE);
+			}
+
 			break;
 		}
 
-		// 用户与控件交互时产生（点击按钮、选择菜单等）
+		// 用户与控件交互
 		case WM_COMMAND: {
 			// 用户点击了"查询IP"按钮
 			if (LOWORD(wParam) == ID_BUTTON_FETCH) {
@@ -209,46 +340,84 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 				// 禁用按钮，防止用户重复点击导致多个并发请求
 				EnableWindow(checkIpButton, FALSE);
 				// 显示加载中
-				SetWindowText(checkIpButton, L"Checking...");
-				SetWindowText(ipDisplayBox, L"Loading...");
+				SetWindowTextW(checkIpButton, L"Checking...");
+				SetWindowTextW(ipDisplayBox, L"Loading...");
 
-				// 启动异步线程
-				HANDLE hThread = CreateThread(NULL, 0, FetchIpThread, (LPVOID)hwnd, 0, NULL);
-				if (hThread) {
-					// 释放句柄，线程继续运行
-					CloseHandle(hThread);
-				} else {
-					// 创建线程失败
-					SetWindowText(ipDisplayBox, L"Failed to create thread");
-					RestoreIpButton(hwnd, L"Retry");
+				DWORD Error = FetchIP(ReqContext);
+				if (Error != ERROR_SUCCESS) {
+					wchar_t buf[64];
+					swprintf(buf, 64, L"Error: %lu", Error);
+					SetWindowTextW(ipDisplayBox, buf);
+					RestoreIpButton(L"Retry");
 				}
 			}
 			break;
 		}
 
-		// 获取IP成功
-		case WM_IP_FETCH_SUCCESS: {
-			wchar_t* ip = (wchar_t*)wParam;
-			SetWindowText(ipDisplayBox, ip);
-			free(ip);
+		// 获取到响应，更新UI
+		case WM_IP_FETCH_DONE: {
+			if (ReqContext && ReqContext->Success) {
+				if (ReqContext->DownloadedBytes >= BUFFER_LEN) {
+					ReqContext->DownloadedBytes = BUFFER_LEN - 1;
+				}
+				ReqContext->OutputBuffer[ReqContext->DownloadedBytes] = '\0';
 
-			RestoreIpButton(hwnd, L"Check my IP");
-			break;
+				// 去掉末尾可能存在的换行符和空白
+				while (ReqContext->DownloadedBytes > 0 &&
+				       (ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\r' ||
+				        ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\n' ||
+				        ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == ' ')) {
+					ReqContext->DownloadedBytes--;
+					ReqContext->OutputBuffer[ReqContext->DownloadedBytes] = '\0';
+				}
+
+				int WideLen = MultiByteToWideChar(CP_UTF8, 0, ReqContext->OutputBuffer, -1, NULL, 0);
+				wchar_t* WideIp = NULL;
+				if (WideLen > 0) {
+					WideIp = (wchar_t*)malloc((size_t)WideLen * sizeof(wchar_t));
+					if (WideIp) MultiByteToWideChar(CP_UTF8, 0, ReqContext->OutputBuffer, -1, WideIp, WideLen);
+				}
+
+				if (WideIp) {
+					SetWindowTextW(ipDisplayBox, WideIp);
+					free(WideIp);
+					RestoreIpButton(L"Check my IP");
+				} else {
+					SetWindowTextW(ipDisplayBox, L"Error: ERROR_NOT_ENOUGH_MEMORY");
+					RestoreIpButton(L"Retry");
+				}
+			} else {
+				wchar_t buf[128];
+				swprintf(buf, 128, L"Error: %lu", ReqContext ? ReqContext->Error : ERROR_GEN_FAILURE);
+				SetWindowTextW(ipDisplayBox, buf);
+				RestoreIpButton(L"Retry");
+			}
+			return 0;
 		}
 
-		// 获取IP失败
-		case WM_IP_FETCH_FAILED: {
-			DWORD err = (DWORD)wParam;
-			wchar_t buf[128];
-			swprintf(buf, 128, L"Error: %lu", err);
-			SetWindowText(ipDisplayBox, buf);
-
-			RestoreIpButton(hwnd, L"Retry");
-			break;
-		}
-
-		// 窗口即将被销毁（用户点击关闭按钮或Alt+F4）
+		// 窗口销毁
 		case WM_DESTROY: {
+			// 释放请求上下文内存
+			if (ReqContext) {
+				ReqContext->Closing = TRUE;
+				// 关闭回调
+				if (ReqContext->SessionHandle) InternetSetStatusCallbackW(ReqContext->SessionHandle, NULL);
+				if (ReqContext->RequestHandle) {
+					InternetCloseHandle(ReqContext->RequestHandle);
+					ReqContext->RequestHandle = NULL;
+				}
+				if (ReqContext->ConnectHandle) {
+					InternetCloseHandle(ReqContext->ConnectHandle);
+					ReqContext->ConnectHandle = NULL;
+				}
+				if (ReqContext->SessionHandle) {
+					InternetCloseHandle(ReqContext->SessionHandle);
+					ReqContext->SessionHandle = NULL;
+				}
+				free(ReqContext);
+				ReqContext = NULL;
+			}
+
 			// 发送WM_QUIT消息到消息队列，结束消息循环
 			PostQuitMessage(0);
 			return 0;  // 返回0表示消息已处理
@@ -256,55 +425,54 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 	}
 
 	// 默认窗口处理函数
-	return DefWindowProc(hwnd, uMsg, wParam, lParam);
+	return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
 /**
  * Windows GUI程序入口点（宽字符版本）
- * 
+ *
  * @param hInstance     应用程序实例句柄 - 标识这个程序在内存中的实例
  * @param hPrevInstance 16位Windows遗留，始终为NULL，现代Windows不使用
  * @param pCmdLine      命令行参数字符串（宽字符版本）
  * @param nCmdShow      窗口初始显示状态
  */
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow) {
+
 	// 初始化通用控件库（如按钮、编辑框等现代样式）
 	InitCommonControls();
 
-	// 定义窗口类名，用于注册和创建窗口
-	const wchar_t CLASS_NAME[] = L"NekoIPWindowClass";
-
 	// 定义窗口类的属性
-	WNDCLASS wc = { 0 };  // {0}初始化所有成员为0，避免未定义行为
-	wc.lpfnWndProc = WindowProc;      // 设置消息处理函数
-	wc.hInstance = hInstance;         // 设置应用程序实例
-	wc.lpszClassName = CLASS_NAME;    // 设置类名，用于CreateWindow时引用
-	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);  // 设置背景画刷（白色背景）
-	wc.hCursor = LoadCursor(NULL, IDC_ARROW);       // 设置鼠标光标（标准箭头）
+	WNDCLASSW wc = { 0 };                          // 初始化所有成员为0，避免未定义行为
+	wc.lpfnWndProc = WindowProc;                   // 设置消息处理函数
+	wc.hInstance = hInstance;                      // 设置应用程序实例
+	wc.lpszClassName = L"NekoIPWindowClass";       // 设置类名，用于CreateWindow时引用
+	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); // 设置背景画刷（白色背景）
+	wc.hCursor = LoadCursorW(NULL, IDC_ARROW);     // 设置鼠标光标（标准箭头）
 
 	// 向Windows注册窗口类
-	RegisterClass(&wc);
+	RegisterClassW(&wc);
 
 	// 创建应用程序主窗口
-	HWND hwnd = CreateWindowEx(0, CLASS_NAME, L"IP Fetcher", 
-	                           WS_OVERLAPPEDWINDOW,
-	                           CW_USEDEFAULT, CW_USEDEFAULT, 300, 180, 
-	                           NULL, NULL, hInstance, NULL);
+	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IP Fetcher",
+	                            WS_OVERLAPPEDWINDOW,
+	                            CW_USEDEFAULT, CW_USEDEFAULT, 300, 180,
+	                            NULL, NULL, hInstance, NULL);
 
 	// 窗口创建失败
-	if (hwnd == NULL) return 0;
+	if (hwnd == NULL) return 1;
 
 	// 读注册表获取当前个性化样式
 	HKEY keyPersonalize;
-	if (RegOpenKeyExW(HKEY_CURRENT_USER, 
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 
-                      0, KEY_READ, &keyPersonalize) == ERROR_SUCCESS)
+	if (RegOpenKeyExW(HKEY_CURRENT_USER,
+	                  L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+	                  0, KEY_READ, &keyPersonalize) == ERROR_SUCCESS)
 	{
 		DWORD personalizeValue;
 		DWORD personalizeValueSize = sizeof(personalizeValue);
 		RegQueryValueExW(keyPersonalize, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&personalizeValue, &personalizeValueSize);
 		RegCloseKey(keyPersonalize);
-		if (personalizeValue == 0) {  // 0 = 深色
+		if (personalizeValue == 0) {
+			// 设置成深色
 			BOOL darkThemes = TRUE;
 			DwmSetWindowAttribute(hwnd, 20, &darkThemes, sizeof(darkThemes));   // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE
 		}
@@ -318,10 +486,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	MSG msg = { 0 };
 
 	// 从消息队列获取消息
-	while (GetMessage(&msg, NULL, 0, 0)) {
-		if (!IsDialogMessage(hwnd, &msg)) {
+	while (GetMessageW(&msg, NULL, 0, 0)) {
+		if (!IsDialogMessageW(hwnd, &msg)) {
 			TranslateMessage(&msg);
-			DispatchMessage(&msg);
+			DispatchMessageW(&msg);
 		}
 	}
 

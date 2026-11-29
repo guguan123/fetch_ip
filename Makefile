@@ -2,7 +2,7 @@
 CC = gcc
 RES = windres
 CFLAGS = -Wall -municode -mwindows -O2
-LIBS = -lwinhttp -lcomctl32 -luser32 -ldwmapi
+LIBS = -lwininet -lcomctl32 -luser32 -ldwmapi
 
 # 目标文件名
 TARGET = fetch_ip.exe
@@ -21,4 +21,4 @@ $(RC_OBJ): $(RC_SRC) app.manifest
 	$(RES) $(RC_SRC) $(RC_OBJ)
 
 clean:
-	rm -f $(TARGET) $(RC_OBJ)
+	rm $(TARGET) $(RC_OBJ)
