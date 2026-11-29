@@ -1,16 +1,16 @@
-#define _UNICODE
 #include <stdio.h>
-#include <windows.h>
-#include <wininet.h>
 #include <stdlib.h>
+#include <windows.h>
+#include <strsafe.h>
+#include <wininet.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 
 #ifdef _MSC_VER
 // Link libraries (MSVC only)
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "user32.lib")
 #pragma comment(lib, "dwmapi.lib")
 // Enable modern visual styles (Common Controls 6.0)
 #pragma comment(linker,"\"/manifestdependency:type='win32' \
@@ -53,24 +53,20 @@ typedef struct _REQUEST_CONTEXT {
 // 全局变量 - 窗口控件句柄与请求上下文
 HWND ipDisplayBox,  // IP显示文本框的句柄
      checkIpButton; // 查询按钮的句柄
-PREQUEST_CONTEXT ReqContext;
 
-void DebugLogA(const char* fmt, ...) {
-	char buf[512];
-	va_list args;
-	va_start(args, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, args);
-	va_end(args);
-	OutputDebugStringA(buf);
-}
+#ifdef DBG
 void DebugLogW(const wchar_t *fmt, ...) {
 	wchar_t buf[512];
 	va_list args;
 	va_start(args, fmt);
-	vswprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, args);
+	StringCchVPrintfW(buf, ARRAYSIZE(buf), fmt, args);
 	va_end(args);
 	OutputDebugStringW(buf);
 }
+#define DBG_LOG(fmt, ...) DebugLogW((fmt), ##__VA_ARGS__)
+#else
+#define DBG_LOG(fmt, ...) ((void)0)
+#endif
 
 /**
  * 恢复按钮状态
@@ -112,10 +108,8 @@ read_loop:
 
 	if (Success) {
 		ReqContext->DownloadedBytes += ReadBytes;
-		DebugLogA("ReadBytes=%lu, ReqContext->DownloadedBytes=%lu\n", ReadBytes, ReqContext->DownloadedBytes);
 		if (ReadBytes == 0 || ReqContext->DownloadedBytes >= BUFFER_LEN - 1) {
 			ReqContext->State = REQ_STATE_COMPLETE;
-			DebugLogA("ReqContext->State=REQ_STATE_COMPLETE\n");
 			return ERROR_SUCCESS;
 		} else {
 			goto read_loop;
@@ -140,10 +134,8 @@ VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
 					if (HttpSendRequestW(ReqContext->RequestHandle, NULL, 0, NULL, 0)) {
 						// 同步发送成功时，直接触发一次读取
 						Error = RecvResponseData(ReqContext);
-						DebugLogA("HttpSendRequestW true, Error=%lu\n", Error);
 					} else {
 						Error = GetLastError();
-						DebugLogA("HttpSendRequestW false, Error=%lu\n", Error);
 					}
 					if (ReqContext->State < REQ_STATE_RESPONSE_RECV_DATA) ReqContext->State = REQ_STATE_RESPONSE_RECV_DATA;
 				} else {
@@ -154,7 +146,6 @@ VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
 			case REQ_STATE_RESPONSE_RECV_DATA:
 				// 读取响应
 				Error = RecvResponseData(ReqContext);
-				DebugLogA("REQ_STATE_RESPONSE_RECV_DATA, Error=%lu\n", Error);
 				break;
 
 			default:
@@ -315,6 +306,7 @@ void ApplyDpiLayout(UINT dpi, HFONT* hUiFont) {
  */
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	static HFONT hUiFont = NULL;
+	static REQUEST_CONTEXT ReqContext = {0};
 
 	switch (uMsg) {
 		// 窗口正在创建
@@ -342,19 +334,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			// 让按钮获得焦点
 			SetFocus(checkIpButton);
 
-			ReqContext = (PREQUEST_CONTEXT)calloc(1, sizeof(REQUEST_CONTEXT));
-			if (!ReqContext) {
-				SetWindowTextW(ipDisplayBox, L"Error: ERROR_NOT_ENOUGH_MEMORY");
-				EnableWindow(checkIpButton, FALSE);
-				break;
-			}
-
-			ReqContext->hwnd = hwnd;
+			ReqContext.hwnd = hwnd;
 
 			// 创建 WinINet 会话句柄并指定异步模式
-			ReqContext->SessionHandle = InternetOpenW(L"WinInet HTTP", INTERNET_OPEN_TYPE_PRECONFIG,
-			                                          NULL, NULL, INTERNET_FLAG_ASYNC);
-			if (ReqContext->SessionHandle == NULL) {
+			ReqContext.SessionHandle = InternetOpenW(L"WinInet HTTP", INTERNET_OPEN_TYPE_PRECONFIG,
+			                                         NULL, NULL, INTERNET_FLAG_ASYNC);
+			if (ReqContext.SessionHandle == NULL) {
 				DWORD Error = GetLastError();
 				wchar_t buf[64];
 				swprintf(buf, 64, L"InternetOpen: %lu", Error);
@@ -364,7 +349,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			}
 
 			// 将句柄的状态回调设置为 Callback 函数
-			if (InternetSetStatusCallbackW(ReqContext->SessionHandle, (INTERNET_STATUS_CALLBACK)CallBack) == INTERNET_INVALID_STATUS_CALLBACK) {
+			if (InternetSetStatusCallbackW(ReqContext.SessionHandle, (INTERNET_STATUS_CALLBACK)CallBack) == INTERNET_INVALID_STATUS_CALLBACK) {
 				SetWindowTextW(ipDisplayBox, L"InternetSetStatusCallback: INTERNET_INVALID_STATUS_CALLBACK");
 				EnableWindow(checkIpButton, FALSE);
 			}
@@ -395,7 +380,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 				SetWindowTextW(checkIpButton, L"Checking...");
 				SetWindowTextW(ipDisplayBox, L"Loading...");
 
-				DWORD Error = FetchIP(ReqContext);
+				DWORD Error = FetchIP(&ReqContext);
 				if (Error != ERROR_SUCCESS) {
 					wchar_t buf[64];
 					swprintf(buf, 64, L"Error: %lu", Error);
@@ -408,25 +393,25 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
 		// 获取到响应，更新UI
 		case WM_IP_FETCH_DONE: {
-			if (ReqContext && ReqContext->Success) {
-				if (ReqContext->DownloadedBytes >= BUFFER_LEN) {
-					ReqContext->DownloadedBytes = BUFFER_LEN - 1;
+			if (ReqContext.Success) {
+				if (ReqContext.DownloadedBytes >= BUFFER_LEN) {
+					ReqContext.DownloadedBytes = BUFFER_LEN - 1;
 				}
-				ReqContext->OutputBuffer[ReqContext->DownloadedBytes] = '\0';
+				ReqContext.OutputBuffer[ReqContext.DownloadedBytes] = '\0';
 
 				// 去掉末尾可能存在的换行符和空白
-				while (ReqContext->DownloadedBytes > 0 &&
-				       (ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\r' ||
-				        ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\n')) {
-					ReqContext->DownloadedBytes--;
-					ReqContext->OutputBuffer[ReqContext->DownloadedBytes] = '\0';
+				while (ReqContext.DownloadedBytes > 0 &&
+				       (ReqContext.OutputBuffer[ReqContext.DownloadedBytes - 1] == '\r' ||
+				        ReqContext.OutputBuffer[ReqContext.DownloadedBytes - 1] == '\n')) {
+					ReqContext.DownloadedBytes--;
+					ReqContext.OutputBuffer[ReqContext.DownloadedBytes] = '\0';
 				}
 
-				int WideLen = MultiByteToWideChar(CP_UTF8, 0, ReqContext->OutputBuffer, -1, NULL, 0);
+				int WideLen = MultiByteToWideChar(CP_UTF8, 0, ReqContext.OutputBuffer, -1, NULL, 0);
 				wchar_t* WideIp = NULL;
 				if (WideLen > 0) {
 					WideIp = (wchar_t*)malloc((size_t)WideLen * sizeof(wchar_t));
-					if (WideIp) MultiByteToWideChar(CP_UTF8, 0, ReqContext->OutputBuffer, -1, WideIp, WideLen);
+					if (WideIp) MultiByteToWideChar(CP_UTF8, 0, ReqContext.OutputBuffer, -1, WideIp, WideLen);
 				}
 
 				if (WideIp) {
@@ -439,7 +424,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 				}
 			} else {
 				wchar_t buf[128];
-				swprintf(buf, 128, L"Error: %lu", ReqContext ? ReqContext->Error : ERROR_GEN_FAILURE);
+				swprintf(buf, 128, L"Error: %lu", ReqContext.Error);
 				SetWindowTextW(ipDisplayBox, buf);
 				RestoreIpButton(L"Retry");
 			}
@@ -449,24 +434,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		// 窗口销毁
 		case WM_DESTROY:
 			// 释放请求上下文内存
-			if (ReqContext) {
-				ReqContext->Closing = TRUE;
-				// 关闭回调
-				if (ReqContext->SessionHandle) InternetSetStatusCallbackW(ReqContext->SessionHandle, NULL);
-				if (ReqContext->RequestHandle) {
-					InternetCloseHandle(ReqContext->RequestHandle);
-					ReqContext->RequestHandle = NULL;
-				}
-				if (ReqContext->ConnectHandle) {
-					InternetCloseHandle(ReqContext->ConnectHandle);
-					ReqContext->ConnectHandle = NULL;
-				}
-				if (ReqContext->SessionHandle) {
-					InternetCloseHandle(ReqContext->SessionHandle);
-					ReqContext->SessionHandle = NULL;
-				}
-				free(ReqContext);
-				ReqContext = NULL;
+			ReqContext.Closing = TRUE;
+			// 关闭回调
+			if (ReqContext.SessionHandle) InternetSetStatusCallbackW(ReqContext.SessionHandle, NULL);
+			if (ReqContext.RequestHandle) {
+				InternetCloseHandle(ReqContext.RequestHandle);
+				ReqContext.RequestHandle = NULL;
+			}
+			if (ReqContext.ConnectHandle) {
+				InternetCloseHandle(ReqContext.ConnectHandle);
+				ReqContext.ConnectHandle = NULL;
+			}
+			if (ReqContext.SessionHandle) {
+				InternetCloseHandle(ReqContext.SessionHandle);
+				ReqContext.SessionHandle = NULL;
 			}
 			if (hUiFont) {
 				DeleteObject(hUiFont);
