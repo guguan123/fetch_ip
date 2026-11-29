@@ -137,7 +137,7 @@ VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
 			case REQ_STATE_SEND_REQ:
 				// 发送请求
 				if (ReqContext->RequestHandle) {
-					if (HttpSendRequestW(ReqContext->RequestHandle, NULL, 0, INTERNET_FLAG_NO_CACHE_WRITE, 0)) {
+					if (HttpSendRequestW(ReqContext->RequestHandle, NULL, 0, NULL, 0)) {
 						// 同步发送成功时，直接触发一次读取
 						Error = RecvResponseData(ReqContext);
 						DebugLogA("HttpSendRequestW true, Error=%lu\n", Error);
@@ -254,7 +254,7 @@ DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
 		NULL,
 		NULL,
 		NULL,
-		INTERNET_FLAG_SECURE,
+		INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_CACHE_WRITE,
 		(DWORD_PTR)ReqContext
 	);
 	if (ReqContext->RequestHandle == NULL) {
@@ -269,6 +269,42 @@ DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
 	return ERROR_SUCCESS;
 }
 
+// 统一按当前 DPI 调整主窗口内部控件位置与字体
+void ApplyDpiLayout(UINT dpi, HFONT* hUiFont) {
+	NONCLIENTMETRICSW ncm;
+	ZeroMemory(&ncm, sizeof(ncm));
+	ncm.cbSize = sizeof(ncm);
+	HFONT newFont;
+
+	// 优先读取当前 DPI 对应的系统消息字体
+	if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi)) {
+		newFont = CreateFontIndirectW(&ncm.lfMessageFont);
+	} else {
+		// 如果失败则回退到Segoe UI按 9pt 计算
+		newFont = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+		                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+	}
+
+	if (newFont) {
+		if (checkIpButton) SendMessageW(checkIpButton, WM_SETFONT, (WPARAM)newFont, TRUE);
+		if (ipDisplayBox)  SendMessageW(ipDisplayBox, WM_SETFONT, (WPARAM)newFont, TRUE);
+		if (*hUiFont) DeleteObject(*hUiFont);
+		*hUiFont = newFont;
+	}
+
+	// 按 96 DPI 基准坐标等比缩放控件位置与大小
+	if (checkIpButton) SetWindowPos(checkIpButton, NULL,
+		                            MulDiv(20, dpi, 96), MulDiv(20, dpi, 96),
+		                            MulDiv(120, dpi, 96), MulDiv(40, dpi, 96),
+		                            SWP_NOZORDER | SWP_NOACTIVATE);
+
+	if (ipDisplayBox) SetWindowPos(ipDisplayBox, NULL,
+		                           MulDiv(20, dpi, 96), MulDiv(80, dpi, 96),
+		                           MulDiv(240, dpi, 96), MulDiv(30, dpi, 96),
+		                           SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 /**
  * 窗口消息处理函数（回调函数）
  *
@@ -278,29 +314,33 @@ DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
  * @param lParam
  */
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+	static HFONT hUiFont = NULL;
+
 	switch (uMsg) {
 		// 窗口正在创建
 		case WM_CREATE: {
-			// 创建按钮控件
+			UINT dpi = GetDpiForWindow(hwnd);
+
+			// 创建按钮控件（先用缩放后的尺寸创建）
 			checkIpButton = CreateWindowExW(0, L"BUTTON", L"Check my IP",
 			                                WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP,
-			                                20, 20, 120, 40,
+			                                MulDiv(20, dpi, 96), MulDiv(20, dpi, 96),
+			                                MulDiv(120, dpi, 96), MulDiv(40, dpi, 96),
 			                                hwnd, (HMENU)ID_BUTTON_FETCH,
 			                                (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), NULL);
 
 			// 创建编辑框控件（文本显示框）
 			ipDisplayBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
 			                               WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP,
-			                               20, 80, 240, 30,
+			                               MulDiv(20, dpi, 96), MulDiv(80, dpi, 96),
+			                               MulDiv(240, dpi, 96), MulDiv(30, dpi, 96),
 			                               hwnd, (HMENU)ID_DISPLAY_IP, NULL, NULL);
+
+			// 应用 DPI 字体与布局
+			ApplyDpiLayout(dpi, &hUiFont);
 
 			// 让按钮获得焦点
 			SetFocus(checkIpButton);
-
-			// 使用系统默认GUI字体
-			HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-			SendMessageW(ipDisplayBox, WM_SETFONT, (WPARAM)hFont, TRUE);
-			SendMessageW(checkIpButton, WM_SETFONT, (WPARAM)hFont, TRUE);
 
 			ReqContext = (PREQUEST_CONTEXT)calloc(1, sizeof(REQUEST_CONTEXT));
 			if (!ReqContext) {
@@ -331,6 +371,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
 			break;
 		}
+
+		// DPI 发生变化（跨屏拖动或系统缩放倍率调整）
+		case WM_DPICHANGED:
+			RECT* const prcNewWindow = (RECT*)lParam;
+			SetWindowPos(hwnd, NULL,
+			             prcNewWindow->left,
+			             prcNewWindow->top,
+			             prcNewWindow->right - prcNewWindow->left,
+			             prcNewWindow->bottom - prcNewWindow->top,
+			             SWP_NOZORDER | SWP_NOACTIVATE);
+			ApplyDpiLayout(HIWORD(wParam), &hUiFont);
+			return 0;
 
 		// 用户与控件交互
 		case WM_COMMAND: {
@@ -365,8 +417,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 				// 去掉末尾可能存在的换行符和空白
 				while (ReqContext->DownloadedBytes > 0 &&
 				       (ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\r' ||
-				        ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\n' ||
-				        ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == ' ')) {
+				        ReqContext->OutputBuffer[ReqContext->DownloadedBytes - 1] == '\n')) {
 					ReqContext->DownloadedBytes--;
 					ReqContext->OutputBuffer[ReqContext->DownloadedBytes] = '\0';
 				}
@@ -396,7 +447,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		}
 
 		// 窗口销毁
-		case WM_DESTROY: {
+		case WM_DESTROY:
 			// 释放请求上下文内存
 			if (ReqContext) {
 				ReqContext->Closing = TRUE;
@@ -417,11 +468,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 				free(ReqContext);
 				ReqContext = NULL;
 			}
+			if (hUiFont) {
+				DeleteObject(hUiFont);
+				hUiFont = NULL;
+			}
 
 			// 发送WM_QUIT消息到消息队列，结束消息循环
 			PostQuitMessage(0);
 			return 0;  // 返回0表示消息已处理
-		}
 	}
 
 	// 默认窗口处理函数
@@ -452,10 +506,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	// 向Windows注册窗口类
 	RegisterClassW(&wc);
 
+	// 按主屏 DPI 缩放初始窗口大小
+	HDC hdcScreen = GetDC(NULL);
+	UINT initDpi = 96;
+	if (hdcScreen) {
+		initDpi = (UINT)GetDeviceCaps(hdcScreen, LOGPIXELSX);
+		ReleaseDC(NULL, hdcScreen);
+	}
+
 	// 创建应用程序主窗口
 	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IP Fetcher",
 	                            WS_OVERLAPPEDWINDOW,
-	                            CW_USEDEFAULT, CW_USEDEFAULT, 300, 180,
+	                            CW_USEDEFAULT, CW_USEDEFAULT,
+	                            MulDiv(300, initDpi, 96), MulDiv(180, initDpi, 96),
 	                            NULL, NULL, hInstance, NULL);
 
 	// 窗口创建失败
