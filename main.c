@@ -47,7 +47,7 @@ typedef struct _REQUEST_CONTEXT {
 	DWORD DownloadedBytes;
 
 	BOOL NotifiedUi;
-	BOOL Closing;
+	LONG Closing;
 } REQUEST_CONTEXT, *PREQUEST_CONTEXT;
 
 // 全局变量 - 窗口控件句柄与请求上下文
@@ -85,6 +85,18 @@ HWND RestoreIpButton(const wchar_t* text) {
 }
 
 /**
+ * 清理 RequestHandle 和 ConnectHandle
+ * 
+ * @param ReqContext Pointer to request context structure
+ */
+void CleanUpRequestContext(__inout_opt PREQUEST_CONTEXT ReqContext) {
+	HINTERNET h = (HINTERNET)InterlockedExchangePointer((PVOID*)&ReqContext->RequestHandle, NULL);
+	if (h) InternetCloseHandle(h);
+	h = (HINTERNET)InterlockedExchangePointer((PVOID*)&ReqContext->ConnectHandle, NULL);
+	if (h) InternetCloseHandle(h);
+}
+
+/**
  * 异步读取响应体
  *
  * @param ReqContext
@@ -92,7 +104,7 @@ HWND RestoreIpButton(const wchar_t* text) {
  */
 DWORD RecvResponseData(__inout PREQUEST_CONTEXT ReqContext) {
 read_loop:
-	if (ReqContext->Closing || ReqContext->RequestHandle == NULL) return ERROR_OPERATION_ABORTED;
+	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0 || ReqContext->RequestHandle == NULL) return ERROR_OPERATION_ABORTED;
 	if (ReqContext->DownloadedBytes >= BUFFER_LEN - 1) {
 		ReqContext->State = REQ_STATE_COMPLETE;
 		return ERROR_SUCCESS;
@@ -125,6 +137,7 @@ read_loop:
  * @param Error 上一次异步调用返回的错误
  */
 VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
+	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0) return;
 
 	if (Error == ERROR_SUCCESS && ReqContext->State != REQ_STATE_COMPLETE) {
 		switch (ReqContext->State) {
@@ -154,20 +167,14 @@ VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
 		}
 	}
 
-	// 还在等异步回调或还没读完（同步读到非零字节且未完成）
-	if (Error == ERROR_IO_PENDING || ReqContext->Closing) return;
+	// 还在等异步回调或已进入关闭流程
+	if (Error == ERROR_IO_PENDING || InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0) return;
 
-	// 请求完成或出错：关闭请求和连接句柄
-	if (ReqContext->RequestHandle) {
-		InternetCloseHandle(ReqContext->RequestHandle);
-		ReqContext->RequestHandle = NULL;
-	}
-	if (ReqContext->ConnectHandle) {
-		InternetCloseHandle(ReqContext->ConnectHandle);
-		ReqContext->ConnectHandle = NULL;
-	}
+	// 请求完成或出错：原子取出并关闭请求和连接句柄
+	CleanUpRequestContext(ReqContext);
+
 	// 通知主线程更新界面
-	if (ReqContext->NotifiedUi != TRUE) {
+	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) == 0 && ReqContext->NotifiedUi != TRUE) {
 		ReqContext->NotifiedUi = TRUE;
 		ReqContext->Success = (Error == ERROR_SUCCESS && ReqContext->State == REQ_STATE_COMPLETE);
 		ReqContext->Error = Error;
@@ -192,7 +199,7 @@ void CALLBACK CallBack(
     __in DWORD dwStatusInformationLength
 ) {
 	PREQUEST_CONTEXT ReqContext = (PREQUEST_CONTEXT)dwContext;
-	if (ReqContext == NULL || ReqContext->Closing) return;
+	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0) return;
 
 	switch (dwInternetStatus) {
 		case INTERNET_STATUS_REQUEST_COMPLETE: {
@@ -215,7 +222,7 @@ void CALLBACK CallBack(
 DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
 	if (ReqContext == NULL) return ERROR_INVALID_PARAMETER;
 	if (ReqContext->SessionHandle == NULL) return ERROR_INVALID_HANDLE;
-	if (ReqContext->Closing) return ERROR_OPERATION_ABORTED;
+	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0) return ERROR_OPERATION_ABORTED;
 
 	ReqContext->State = REQ_STATE_SEND_REQ;
 	ReqContext->Error = ERROR_SUCCESS;
@@ -250,8 +257,8 @@ DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
 	);
 	if (ReqContext->RequestHandle == NULL) {
 		DWORD Error = GetLastError();
-		InternetCloseHandle(ReqContext->ConnectHandle);
-		ReqContext->ConnectHandle = NULL;
+		HINTERNET ConnectHandle = (HINTERNET)InterlockedExchangePointer((PVOID*)&ReqContext->ConnectHandle, NULL);
+		if (ConnectHandle) InternetCloseHandle(ConnectHandle);
 		return Error;
 	}
 
@@ -433,18 +440,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
 		// 窗口销毁
 		case WM_DESTROY:
-			// 释放请求上下文内存
-			ReqContext.Closing = TRUE;
+			// 将 Closing 置位 1
+			InterlockedExchange(&ReqContext.Closing, 1);
+
 			// 关闭回调
 			if (ReqContext.SessionHandle) InternetSetStatusCallbackW(ReqContext.SessionHandle, NULL);
-			if (ReqContext.RequestHandle) {
-				InternetCloseHandle(ReqContext.RequestHandle);
-				ReqContext.RequestHandle = NULL;
-			}
-			if (ReqContext.ConnectHandle) {
-				InternetCloseHandle(ReqContext.ConnectHandle);
-				ReqContext.ConnectHandle = NULL;
-			}
+			// 释放请求上下文内存
+			CleanUpRequestContext(&ReqContext);
 			if (ReqContext.SessionHandle) {
 				InternetCloseHandle(ReqContext.SessionHandle);
 				ReqContext.SessionHandle = NULL;
