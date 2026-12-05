@@ -56,8 +56,8 @@ void DebugLogW(const wchar_t *fmt, ...) {
 #define DBG_LOG(fmt, ...) ((void)0)
 #endif
 
-typedef BOOL (WINAPI *PFN_SystemParametersInfoForDpi)(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni, UINT dpi);
 typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND hwnd);
+typedef BOOL (WINAPI *PFN_SystemParametersInfoForDpi)(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni, UINT dpi);
 
 /**
  * 恢复按钮状态
@@ -324,7 +324,7 @@ void ApplyDpiLayout(UINT dpi, HFONT *hUiFont) {
  */
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	static HFONT hUiFont = NULL;
-	static REQUEST_CONTEXT ReqContext = {0};
+	static REQUEST_CONTEXT ReqContext = { 0 };
 
 	switch (uMsg) {
 		// 窗口正在创建
@@ -344,16 +344,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			// 创建按钮控件（先用缩放后的尺寸创建）
 			checkIpButton = CreateWindowExW(0, L"BUTTON", L"Check my IP",
 			                                WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP,
-			                                MulDiv(20, dpi, 96), MulDiv(20, dpi, 96),
-			                                MulDiv(120, dpi, 96), MulDiv(40, dpi, 96),
+			                                20, 20, 120, 40,
 			                                hwnd, (HMENU)ID_BUTTON_FETCH,
 			                                (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), NULL);
 
 			// 创建编辑框控件（文本显示框）
 			ipDisplayBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
 			                               WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP,
-			                               MulDiv(20, dpi, 96), MulDiv(80, dpi, 96),
-			                               MulDiv(240, dpi, 96), MulDiv(30, dpi, 96),
+			                               20, 80, 240, 30,
 			                               hwnd, (HMENU)ID_DISPLAY_IP, NULL, NULL);
 
 			// 应用 DPI 字体与布局
@@ -502,37 +500,51 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	UNREFERENCED_PARAMETER(hPrevInstance);
 	UNREFERENCED_PARAMETER(pCmdLine);
 
-	// 初始化通用控件库（如按钮、编辑框等现代样式）
-	InitCommonControls();
+	// 初始化通用控件库
+	INITCOMMONCONTROLSEX InitCtrls = { sizeof(InitCtrls), ICC_STANDARD_CLASSES };
+	InitCommonControlsEx(&InitCtrls);
 
 	// 定义窗口类的属性
-	WNDCLASSW wc = { 0 };                          // 初始化所有成员为0，避免未定义行为
-	wc.lpfnWndProc = WindowProc;                   // 设置消息处理函数
-	wc.hInstance = hInstance;                      // 设置应用程序实例
-	wc.lpszClassName = L"NekoIPWindowClass";       // 设置类名，用于CreateWindow时引用
-	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); // 设置背景画刷（白色背景）
-	wc.hCursor = LoadCursorW(NULL, IDC_ARROW);     // 设置鼠标光标（标准箭头）
+	WNDCLASSW wc = { 0 };                            // 初始化所有成员为0
+	wc.lpfnWndProc   = WindowProc;                   // 设置消息处理函数
+	wc.hInstance     = hInstance;                    // 设置应用程序实例
+	wc.lpszClassName = L"NekoIPWindowClass";         // 设置类名，用于CreateWindow时引用
+	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);   // 设置背景画刷（白色背景）
+	wc.hCursor       = LoadCursorW(NULL, IDC_ARROW); // 设置鼠标光标（标准箭头）
 
 	// 向Windows注册窗口类
 	RegisterClassW(&wc);
 
-	// 按主屏 DPI 缩放初始窗口大小
-	HDC hdcScreen = GetDC(NULL);
-	UINT initDpi = 96;
-	if (hdcScreen) {
-		initDpi = (UINT)GetDeviceCaps(hdcScreen, LOGPIXELSX);
-		ReleaseDC(NULL, hdcScreen);
-	}
-
 	// 创建应用程序主窗口
 	HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IP Fetcher",
 	                            WS_OVERLAPPEDWINDOW,
-	                            CW_USEDEFAULT, CW_USEDEFAULT,
-	                            MulDiv(300, initDpi, 96), MulDiv(180, initDpi, 96),
+	                            CW_USEDEFAULT, CW_USEDEFAULT, 300, 180,
 	                            NULL, NULL, hInstance, NULL);
 
-	// 窗口创建失败
-	if (hwnd == NULL) return 1;
+	if (hwnd) {
+		// 获取系统 DPI
+		PFN_GetDpiForWindow GetDpiForWindow = (PFN_GetDpiForWindow)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+		UINT dpi = 96;
+		if (GetDpiForWindow) {
+			dpi = GetDpiForWindow(hwnd);
+		} else {
+			// 按主屏 DPI 缩放初始窗口大小
+			HDC hdc = GetDC(NULL);
+			if (hdc) {
+				dpi = (UINT)GetDeviceCaps(hdc, LOGPIXELSX);
+				ReleaseDC(NULL, hdc);
+			}
+		}
+
+		// 设置显示缩放
+		SetWindowPos(hwnd, NULL,
+		             0, 0,
+		             MulDiv(300, dpi, 96), MulDiv(180, dpi, 96),
+		             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+	} else {
+		// 窗口创建失败
+		return 1;
+	}
 
 	// 读注册表获取当前个性化样式
 	HKEY keyPersonalize;
@@ -554,12 +566,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	// 显示窗口，nCmdShow参数控制窗口初始状态（正常显示、最小化、最大化等）
 	ShowWindow(hwnd, nCmdShow);
 
-	// 消息循环
-	// MSG结构体存储消息信息
+	// Run the message loop.
 	MSG msg = { 0 };
-
-	// 从消息队列获取消息
-	while (GetMessageW(&msg, NULL, 0, 0)) {
+	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
 		if (!IsDialogMessageW(hwnd, &msg)) {
 			TranslateMessage(&msg);
 			DispatchMessageW(&msg);
