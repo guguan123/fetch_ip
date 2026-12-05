@@ -68,6 +68,9 @@ void DebugLogW(const wchar_t *fmt, ...) {
 #define DBG_LOG(fmt, ...) ((void)0)
 #endif
 
+typedef BOOL (WINAPI *PFN_SystemParametersInfoForDpi)(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni, UINT dpi);
+typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND hwnd);
+
 /**
  * 恢复按钮状态
  *
@@ -198,6 +201,9 @@ void CALLBACK CallBack(
     __in_bcount(dwStatusInformationLength) LPVOID lpvStatusInformation,
     __in DWORD dwStatusInformationLength
 ) {
+	UNREFERENCED_PARAMETER(hInternet);
+	UNREFERENCED_PARAMETER(dwStatusInformationLength);
+
 	PREQUEST_CONTEXT ReqContext = (PREQUEST_CONTEXT)dwContext;
 	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0) return;
 
@@ -268,16 +274,28 @@ DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
 }
 
 // 统一按当前 DPI 调整主窗口内部控件位置与字体
-void ApplyDpiLayout(UINT dpi, HFONT* hUiFont) {
+void ApplyDpiLayout(UINT dpi, HFONT *hUiFont) {
 	NONCLIENTMETRICSW ncm;
 	ZeroMemory(&ncm, sizeof(ncm));
 	ncm.cbSize = sizeof(ncm);
-	HFONT newFont;
+	HFONT newFont = NULL;
+	PFN_SystemParametersInfoForDpi SystemParametersInfoForDpi = (PFN_SystemParametersInfoForDpi)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi");
 
 	// 优先读取当前 DPI 对应的系统消息字体
-	if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi)) {
+	if (SystemParametersInfoForDpi && SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi)) {
 		newFont = CreateFontIndirectW(&ncm.lfMessageFont);
-	} else {
+	} else if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+		// 退回读当前系统字体，再按 dpi / systemDpi 等比缩放 lfHeight
+		HDC hdc = GetDC(NULL);
+		UINT systemDpi = 96;
+		if (hdc) {
+			systemDpi = (UINT)GetDeviceCaps(hdc, LOGPIXELSY);
+			ReleaseDC(NULL, hdc);
+		}
+
+		if (ncm.lfMessageFont.lfHeight) ncm.lfMessageFont.lfHeight = MulDiv(ncm.lfMessageFont.lfHeight, dpi, (int)systemDpi);
+		newFont = CreateFontIndirectW(&ncm.lfMessageFont);
+	} if (newFont == NULL) {
 		// 如果失败则回退到Segoe UI按 9pt 计算
 		newFont = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
 		                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -318,7 +336,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 	switch (uMsg) {
 		// 窗口正在创建
 		case WM_CREATE: {
-			UINT dpi = GetDpiForWindow(hwnd);
+			UINT dpi = 96;
+			PFN_GetDpiForWindow GetDpiForWindow = (PFN_GetDpiForWindow)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+			if (GetDpiForWindow) {
+				dpi = GetDpiForWindow(hwnd);
+			} else {
+				HDC hdc = GetDC(hwnd);
+				if (hdc) {
+					dpi = (UINT)GetDeviceCaps(hdc, LOGPIXELSY);
+					ReleaseDC(hwnd, hdc);
+				}
+			}
 
 			// 创建按钮控件（先用缩放后的尺寸创建）
 			checkIpButton = CreateWindowExW(0, L"BUTTON", L"Check my IP",
@@ -474,6 +502,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
  * @param nCmdShow      窗口初始显示状态
  */
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow) {
+	UNREFERENCED_PARAMETER(hPrevInstance);
+	UNREFERENCED_PARAMETER(pCmdLine);
 
 	// 初始化通用控件库（如按钮、编辑框等现代样式）
 	InitCommonControls();
