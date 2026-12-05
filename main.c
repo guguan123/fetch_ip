@@ -29,7 +29,7 @@ typedef struct _REQUEST_CONTEXT {
 
 	REQ_STATE State;
 	DWORD Error;
-	BOOL Success;
+	DWORD StatusCode;
 
 	char OutputBuffer[BUFFER_LEN];
 	DWORD DownloadedBytes;
@@ -101,17 +101,17 @@ read_loop:
 		return ERROR_SUCCESS;
 	}
 
-	DWORD ReadBytes;
+	DWORD BytesRead;
 	BOOL Success = InternetReadFile(
 		ReqContext->RequestHandle,
 		ReqContext->OutputBuffer + ReqContext->DownloadedBytes,
 		BUFFER_LEN - 1 - ReqContext->DownloadedBytes,
-		&ReadBytes
+		&BytesRead
 	);
 
 	if (Success) {
-		ReqContext->DownloadedBytes += ReadBytes;
-		if (ReadBytes == 0 || ReqContext->DownloadedBytes >= BUFFER_LEN - 1) {
+		ReqContext->DownloadedBytes += BytesRead;
+		if (BytesRead == 0 || ReqContext->DownloadedBytes >= BUFFER_LEN - 1) {
 			ReqContext->State = REQ_STATE_COMPLETE;
 			return ERROR_SUCCESS;
 		} else {
@@ -161,13 +161,18 @@ VOID ProcessRequest(__inout PREQUEST_CONTEXT ReqContext, __in DWORD Error) {
 	// 还在等异步回调或已进入关闭流程
 	if (Error == ERROR_IO_PENDING || InterlockedCompareExchange(&ReqContext->Closing, 0, 0) != 0) return;
 
+	// 在关闭句柄前读取 HTTP 状态码
+	if (Error == ERROR_SUCCESS && ReqContext->State == REQ_STATE_COMPLETE && ReqContext->RequestHandle) {
+		DWORD size = sizeof(ReqContext->StatusCode);
+		HttpQueryInfoW(ReqContext->RequestHandle, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &ReqContext->StatusCode, &size, NULL);
+	}
+
 	// 请求完成或出错：原子取出并关闭请求和连接句柄
 	CleanUpRequestContext(ReqContext);
 
 	// 通知主线程更新界面
 	if (InterlockedCompareExchange(&ReqContext->Closing, 0, 0) == 0 && ReqContext->NotifiedUi != TRUE) {
 		ReqContext->NotifiedUi = TRUE;
-		ReqContext->Success = (Error == ERROR_SUCCESS && ReqContext->State == REQ_STATE_COMPLETE);
 		ReqContext->Error = Error;
 		PostMessageW(ReqContext->hwnd, WM_IP_FETCH_DONE, 0, (LPARAM)ReqContext);
 	}
@@ -220,7 +225,7 @@ DWORD FetchIP(PREQUEST_CONTEXT ReqContext) {
 
 	ReqContext->State = REQ_STATE_SEND_REQ;
 	ReqContext->Error = ERROR_SUCCESS;
-	ReqContext->Success = FALSE;
+	ReqContext->StatusCode = FALSE;
 	ReqContext->DownloadedBytes = 0;
 	ReqContext->OutputBuffer[0] = '\0';
 	ReqContext->NotifiedUi = FALSE;
@@ -363,9 +368,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			ReqContext.SessionHandle = InternetOpenW(L"WinInet HTTP", INTERNET_OPEN_TYPE_PRECONFIG,
 			                                         NULL, NULL, INTERNET_FLAG_ASYNC);
 			if (ReqContext.SessionHandle == NULL) {
-				DWORD Error = GetLastError();
-				wchar_t buf[64];
-				swprintf(buf, 64, L"InternetOpen: %lu", Error);
+				wchar_t buf[32];
+				StringCchPrintfW(buf, ARRAYSIZE(buf), L"Init Error: %lu", GetLastError());
 				SetWindowTextW(ipDisplayBox, buf);
 				EnableWindow(checkIpButton, FALSE);
 				break;
@@ -381,7 +385,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		}
 
 		// DPI 发生变化（跨屏拖动或系统缩放倍率调整）
-		case WM_DPICHANGED:
+		case WM_DPICHANGED: {
 			RECT* const prcNewWindow = (RECT*)lParam;
 			SetWindowPos(hwnd, NULL,
 			             prcNewWindow->left,
@@ -391,9 +395,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			             SWP_NOZORDER | SWP_NOACTIVATE);
 			ApplyDpiLayout(HIWORD(wParam), &hUiFont);
 			return 0;
+		}
 
 		// 用户与控件交互
-		case WM_COMMAND: {
+		case WM_COMMAND:
 			// 用户点击了"查询IP"按钮
 			if (LOWORD(wParam) == ID_BUTTON_FETCH) {
 
@@ -405,21 +410,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
 				DWORD Error = FetchIP(&ReqContext);
 				if (Error != ERROR_SUCCESS) {
-					wchar_t buf[64];
-					swprintf(buf, 64, L"Error: %lu", Error);
+					wchar_t buf[32];
+					StringCchPrintfW(buf, ARRAYSIZE(buf), L"Error: %lu", Error);
 					SetWindowTextW(ipDisplayBox, buf);
 					RestoreIpButton(L"Retry");
 				}
 			}
 			break;
-		}
 
 		// 获取到响应，更新UI
-		case WM_IP_FETCH_DONE: {
-			if (ReqContext.Success) {
-				if (ReqContext.DownloadedBytes >= BUFFER_LEN) {
-					ReqContext.DownloadedBytes = BUFFER_LEN - 1;
-				}
+		case WM_IP_FETCH_DONE:
+			if (ReqContext.StatusCode >= 200 && ReqContext.StatusCode < 300) {
 				ReqContext.OutputBuffer[ReqContext.DownloadedBytes] = '\0';
 
 				// 去掉末尾可能存在的换行符和空白
@@ -430,29 +431,37 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 					ReqContext.OutputBuffer[ReqContext.DownloadedBytes] = '\0';
 				}
 
-				int WideLen = MultiByteToWideChar(CP_UTF8, 0, ReqContext.OutputBuffer, -1, NULL, 0);
 				wchar_t* WideIp = NULL;
+				int WideLen = MultiByteToWideChar(CP_UTF8, 0, ReqContext.OutputBuffer, -1, NULL, 0);
 				if (WideLen > 0) {
 					WideIp = (wchar_t*)malloc((size_t)WideLen * sizeof(wchar_t));
-					if (WideIp) MultiByteToWideChar(CP_UTF8, 0, ReqContext.OutputBuffer, -1, WideIp, WideLen);
-				}
-
-				if (WideIp) {
-					SetWindowTextW(ipDisplayBox, WideIp);
-					free(WideIp);
-					RestoreIpButton(L"Check my IP");
+					if (WideIp) {
+						MultiByteToWideChar(CP_UTF8, 0, ReqContext.OutputBuffer, -1, WideIp, WideLen);
+						SetWindowTextW(ipDisplayBox, WideIp);
+						free(WideIp);
+						RestoreIpButton(L"Check my IP");
+					} else {
+						SetWindowTextW(ipDisplayBox, L"Error: ERROR_NOT_ENOUGH_MEMORY");
+						RestoreIpButton(L"Retry");
+					}
 				} else {
-					SetWindowTextW(ipDisplayBox, L"Error: ERROR_NOT_ENOUGH_MEMORY");
+					wchar_t buf[32];
+					StringCchPrintfW(buf, ARRAYSIZE(buf), L"Decode Error: %lu", GetLastError());
+					SetWindowTextW(ipDisplayBox, buf);
 					RestoreIpButton(L"Retry");
 				}
+			} else if (ReqContext.StatusCode) {
+				wchar_t buf[32];
+				StringCchPrintfW(buf, ARRAYSIZE(buf), L"HTTP Error: %lu", ReqContext.StatusCode);
+				SetWindowTextW(ipDisplayBox, buf);
+				RestoreIpButton(L"Retry");
 			} else {
-				wchar_t buf[128];
-				swprintf(buf, 128, L"Error: %lu", ReqContext.Error);
+				wchar_t buf[32];
+				StringCchPrintfW(buf, ARRAYSIZE(buf), L"Error: %lu", ReqContext.Error);
 				SetWindowTextW(ipDisplayBox, buf);
 				RestoreIpButton(L"Retry");
 			}
 			return 0;
-		}
 
 		// 窗口销毁
 		case WM_DESTROY:
@@ -531,7 +540,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
 	                  L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
 	                  0, KEY_READ, &keyPersonalize) == ERROR_SUCCESS)
 	{
-		DWORD personalizeValue;
+		DWORD personalizeValue = 1;
 		DWORD personalizeValueSize = sizeof(personalizeValue);
 		RegQueryValueExW(keyPersonalize, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&personalizeValue, &personalizeValueSize);
 		RegCloseKey(keyPersonalize);
