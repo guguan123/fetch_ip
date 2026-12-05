@@ -1,4 +1,4 @@
 #include <windows.h>
 
 // 定义清单文件的 ID 和类型
-CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "fetch_ip.exe.manifest"

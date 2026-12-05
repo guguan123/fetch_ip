@@ -18,5 +18,5 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(RC_OBJ)
 	$(CC) $(CFLAGS) $(SRCS) $(RC_OBJ) -o $(TARGET) $(LDFLAGS) $(LIBS)
 
-$(RC_OBJ): $(RC_SRC) app.manifest
+$(RC_OBJ): $(RC_SRC) fetch_ip.exe.manifest
 	$(RES) $(RC_SRC) -O coff -o $(RC_OBJ)

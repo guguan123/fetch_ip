@@ -6,18 +6,6 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 
-#ifdef _MSC_VER
-// Link libraries (MSVC only)
-#pragma comment(lib, "wininet.lib")
-#pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "dwmapi.lib")
-// Enable modern visual styles (Common Controls 6.0)
-#pragma comment(linker,"\"/manifestdependency:type='win32' \
-name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
-processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
-#endif
-
 // 控件ID与自定义异步完成消息定义
 #define ID_BUTTON_FETCH  IDOK          // "查询IP"按钮的ID
 #define ID_DISPLAY_IP    102           // 显示IP的文本框ID
